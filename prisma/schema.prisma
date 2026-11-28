@@ -1,0 +1,1118 @@
+// NevonAI HRMS — PostgreSQL database `nevonai_hrms`
+// Phase 1 · Foundation: identity & sessions, RBAC, audit, files, notifications, approval engine,
+// and the core organization (departments, designations, employees) every module builds on.
+// Module tables (attendance, leave, payroll, …) are added in later migrations.
+// Plan & status: documents/API_Phases_and_Status.md
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/server/db/generated"
+  runtime  = "nodejs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────── RBAC ─────────────────────────
+// Enum values match src/types/rbac.ts so the API and UI share one vocabulary.
+
+enum ModuleKey {
+  ess
+  company
+  employees
+  time
+  payroll
+  performance
+  recruitment
+  learning
+  compliance
+  analytics
+  engagement
+  admin
+}
+
+enum PermissionAction {
+  view
+  create
+  edit
+  approve
+  delete
+}
+
+enum DataScope {
+  Self
+  Team
+  Department
+  Organization
+}
+
+enum SensitiveField {
+  salary
+  bank
+  statutory
+}
+
+model Role {
+  id          String            @id @default(uuid()) @db.Uuid
+  key         String            @unique @db.VarChar(40) // SUPER_ADMIN, HR_ADMIN, …
+  name        String            @unique @db.VarChar(80) // "Super Admin" — matches the UI's Role type
+  description String            @default("")
+  isSystem    Boolean           @default(true)
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  permissions RolePermission[]
+  fieldAccess RoleFieldAccess[]
+  users       User[]
+
+  @@map("roles")
+}
+
+/// One row per role × module. No row = no access to that module.
+model RolePermission {
+  roleId    String             @db.Uuid
+  module    ModuleKey
+  actions   PermissionAction[]
+  scope     DataScope
+  updatedAt DateTime           @updatedAt
+  role      Role               @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, module])
+  @@map("role_permissions")
+}
+
+/// Field-level visibility of sensitive data per role.
+model RoleFieldAccess {
+  roleId    String         @db.Uuid
+  field     SensitiveField
+  visible   Boolean        @default(false)
+  updatedAt DateTime       @updatedAt
+  role      Role           @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, field])
+  @@map("role_field_access")
+}
+
+// ───────────────────────── Identity ─────────────────────────
+
+enum UserStatus {
+  ACTIVE
+  DISABLED
+}
+
+model User {
+  id                   String                 @id @default(uuid()) @db.Uuid
+  email                String                 @unique @db.VarChar(254) // stored lower-case
+  passwordHash         String? // null until the user sets a password from an invite/reset link
+  status               UserStatus             @default(ACTIVE)
+  roleId               String                 @db.Uuid
+  employeeId           String?                @unique @db.Uuid // null for external users such as auditors
+  failedLogins         Int                    @default(0)
+  lockedUntil          DateTime?
+  lastLoginAt          DateTime?
+  passwordChangedAt    DateTime?
+  createdAt            DateTime               @default(now())
+  updatedAt            DateTime               @updatedAt
+  role                 Role                   @relation(fields: [roleId], references: [id])
+  employee             Employee?              @relation(fields: [employeeId], references: [id])
+  sessions             Session[]
+  passwordResets       PasswordReset[]
+  auditEntries         AuditLog[]
+  files                FileObject[]
+  notifications        Notification[]
+  verifiedDocuments    EmployeeDocument[]     @relation("DocumentVerifier")
+  statusChanges        EmployeeStatusChange[]
+  completedTasks       LifecycleTask[]
+  assetAssignmentsMade AssetAssignment[]      @relation("AssetAssignedBy")
+  reviewedChanges      ProfileChangeRequest[] @relation("ChangeReviewer")
+  reviewedRequests     AccessRequest[]        @relation("AccessRequestReviewer")
+  approvalDecisions    ApprovalStep[]         @relation("ApprovalDecider")
+
+  @@index([roleId])
+  @@map("users")
+}
+
+/// Server-side sessions. The browser holds an opaque token in an HttpOnly cookie; only its HMAC is stored.
+model Session {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  tokenHash  String   @unique @db.Char(64)
+  expiresAt  DateTime
+  lastSeenAt DateTime @default(now())
+  ip         String?  @db.VarChar(64)
+  userAgent  String?  @db.VarChar(300)
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model PasswordReset {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique @db.Char(64)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("password_resets")
+}
+
+enum AccessRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// Self-service "request access" submissions (the /register page). HR approves them to create a user.
+model AccessRequest {
+  id           String              @id @default(uuid()) @db.Uuid
+  fullName     String              @db.VarChar(120)
+  email        String              @db.VarChar(254)
+  employeeCode String?             @db.VarChar(20)
+  department   String?             @db.VarChar(120)
+  status       AccessRequestStatus @default(PENDING)
+  reviewedById String?             @db.Uuid
+  reviewedAt   DateTime?
+  reviewNote   String?             @db.VarChar(500)
+  createdAt    DateTime            @default(now())
+  reviewedBy   User?               @relation("AccessRequestReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([status])
+  @@index([email])
+  @@map("access_requests")
+}
+
+// ───────────────────────── Audit, files, notifications ─────────────────────────
+
+/// Append-only: who accessed or changed what, and when.
+model AuditLog {
+  id          BigInt   @id @default(autoincrement())
+  at          DateTime @default(now())
+  actorUserId String?  @db.Uuid
+  actorName   String?  @db.VarChar(160)
+  actorRole   String?  @db.VarChar(80)
+  action      String   @db.VarChar(60)
+  entity      String   @db.VarChar(60)
+  entityId    String?  @db.VarChar(80)
+  detail      Json?
+  ip          String?  @db.VarChar(64)
+  actor       User?    @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([at])
+  @@index([entity, entityId])
+  @@index([actorUserId])
+  @@map("audit_logs")
+}
+
+/// Uploaded files (employee documents, claim receipts). Bytes live in storage; this is the index.
+model FileObject {
+  id                String             @id @default(uuid()) @db.Uuid
+  ownerUserId       String             @db.Uuid
+  purpose           String             @db.VarChar(40) // employee-document, claim-receipt, …
+  originalName      String             @db.VarChar(255)
+  mimeType          String             @db.VarChar(100)
+  sizeBytes         Int
+  sha256            String             @db.Char(64)
+  storageKey        String             @unique @db.VarChar(200)
+  createdAt         DateTime           @default(now())
+  owner             User               @relation(fields: [ownerUserId], references: [id])
+  employeeDocuments EmployeeDocument[]
+  claimReceipts     Claim[]
+
+  @@index([ownerUserId])
+  @@map("files")
+}
+
+model Notification {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  kind      String    @db.VarChar(40) // approval.pending, approval.decided, approval.escalated, …
+  title     String    @db.VarChar(200)
+  body      String    @default("")
+  link      String?   @db.VarChar(300)
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+// ───────────────────────── Approval engine ─────────────────────────
+
+/// A configurable approval chain (leave, regularization, expense, …). Levels are JSON specs, e.g.
+/// [{ "type": "reporting_manager" }, { "type": "department_head", "when": { "minDays": 4 } }, { "type": "role", "roleKey": "HR_EXECUTIVE" }]
+model ApprovalWorkflow {
+  id        String            @id @default(uuid()) @db.Uuid
+  key       String            @unique @db.VarChar(40)
+  name      String            @db.VarChar(120)
+  trigger   String            @default("")
+  levels    Json
+  slaHours  Int
+  escalate  Boolean           @default(true)
+  updatedAt DateTime          @updatedAt
+  requests  ApprovalRequest[]
+
+  @@map("approval_workflows")
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  PARTIALLY_APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum StepStatus {
+  WAITING
+  PENDING
+  APPROVED
+  REJECTED
+  SKIPPED
+}
+
+model ApprovalRequest {
+  id                  String           @id @default(uuid()) @db.Uuid
+  workflowId          String           @db.Uuid
+  subjectType         String           @db.VarChar(40) // leave_request, regularization, claim, …
+  subjectId           String           @db.VarChar(80)
+  requesterEmployeeId String           @db.Uuid
+  summary             String           @db.VarChar(300)
+  status              ApprovalStatus   @default(PENDING)
+  currentLevel        Int              @default(0)
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+  closedAt            DateTime?
+  workflow            ApprovalWorkflow @relation(fields: [workflowId], references: [id])
+  requester           Employee         @relation("ApprovalRequester", fields: [requesterEmployeeId], references: [id])
+  steps               ApprovalStep[]
+
+  @@unique([subjectType, subjectId])
+  @@index([status])
+  @@index([requesterEmployeeId])
+  @@map("approval_requests")
+}
+
+model ApprovalStep {
+  id                      String          @id @default(uuid()) @db.Uuid
+  requestId               String          @db.Uuid
+  level                   Int
+  label                   String          @db.VarChar(80)
+  approverEmployeeId      String?         @db.Uuid // a specific person (manager, department head)…
+  approverRoleKey         String?         @db.VarChar(40) // …or anyone holding a role (HR, finance)
+  status                  StepStatus      @default(WAITING)
+  dueAt                   DateTime?
+  escalationCount         Int             @default(0)
+  escalatedFromEmployeeId String?         @db.Uuid
+  decidedByUserId         String?         @db.Uuid
+  decidedAt               DateTime?
+  remarks                 String?         @db.VarChar(500)
+  decisionDetail          Json? // e.g. dates approved in a partial approval
+  request                 ApprovalRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  approver                Employee?       @relation("ApprovalApprover", fields: [approverEmployeeId], references: [id])
+  decidedBy               User?           @relation("ApprovalDecider", fields: [decidedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([requestId, level])
+  @@index([approverEmployeeId, status])
+  @@index([approverRoleKey, status])
+  @@index([status, dueAt])
+  @@map("approval_steps")
+}
+
+// ───────────────────────── Organization ─────────────────────────
+
+/// Departments and sub-departments (a sub-department has a parent).
+model Department {
+  id               String        @id @default(uuid()) @db.Uuid
+  code             String        @unique @db.VarChar(20)
+  name             String        @db.VarChar(120)
+  costCenter       String?       @db.VarChar(40)
+  parentId         String?       @db.Uuid
+  headId           String?       @db.Uuid
+  plannedHeadcount Int?
+  isActive         Boolean       @default(true)
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+  parent           Department?   @relation("DepartmentTree", fields: [parentId], references: [id])
+  children         Department[]  @relation("DepartmentTree")
+  head             Employee?     @relation("DepartmentHead", fields: [headId], references: [id])
+  employees        Employee[]    @relation("EmployeeDepartment")
+  designations     Designation[]
+
+  @@unique([parentId, name])
+  @@index([parentId])
+  @@map("departments")
+}
+
+model Designation {
+  id           String     @id @default(uuid()) @db.Uuid
+  title        String     @db.VarChar(120)
+  departmentId String     @db.Uuid
+  grade        String     @db.VarChar(10)
+  payBandMin   Decimal?   @db.Decimal(14, 2)
+  payBandMax   Decimal?   @db.Decimal(14, 2)
+  eligibility  String     @default("")
+  isActive     Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  department   Department @relation(fields: [departmentId], references: [id])
+  employees    Employee[]
+
+  @@unique([departmentId, title])
+  @@map("designations")
+}
+
+enum EmploymentStatus {
+  ACTIVE
+  PROBATION
+  NOTICE_PERIOD
+  EXITED
+}
+
+/// Employee master. Each employee has exactly one department, one designation and one reporting manager.
+model Employee {
+  id                 String                 @id @default(uuid()) @db.Uuid
+  code               String                 @unique @db.VarChar(20) // NV-001
+  firstName          String                 @db.VarChar(80)
+  lastName           String                 @db.VarChar(80)
+  workEmail          String                 @unique @db.VarChar(254)
+  phone              String?                @db.VarChar(30)
+  departmentId       String                 @db.Uuid
+  designationId      String                 @db.Uuid
+  managerId          String?                @db.Uuid
+  location           String?                @db.VarChar(80)
+  dateOfJoining      DateTime               @db.Date
+  status             EmploymentStatus       @default(PROBATION)
+  // Sensitive — masked by RoleFieldAccess (salary / bank / statutory). Encryption at rest is a Phase 4 item.
+  annualCtc          Decimal?               @db.Decimal(14, 2)
+  bankAccount        String?                @db.VarChar(40)
+  bankIfsc           String?                @db.VarChar(15)
+  pan                String?                @db.VarChar(10)
+  uan                String?                @db.VarChar(12)
+  esiNumber          String?                @db.VarChar(17)
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+  department         Department             @relation("EmployeeDepartment", fields: [departmentId], references: [id])
+  designation        Designation            @relation(fields: [designationId], references: [id])
+  manager            Employee?              @relation("ReportingLine", fields: [managerId], references: [id])
+  reports            Employee[]             @relation("ReportingLine")
+  headOf             Department[]           @relation("DepartmentHead")
+  dateOfBirth        DateTime?              @db.Date
+  probationEndsOn    DateTime?              @db.Date
+  exitDate           DateTime?              @db.Date // last working day once notice is served
+  exitReason         String?                @db.VarChar(300)
+  showBirthday       Boolean                @default(true) // shown in the company birthday list unless the employee opts out
+  user               User?
+  approvalsRequested ApprovalRequest[]      @relation("ApprovalRequester")
+  approvalsAssigned  ApprovalStep[]         @relation("ApprovalApprover")
+  attendance         AttendanceRecord[]
+  regularizations    Regularization[]
+  leaveLedger        LeaveLedgerEntry[]
+  leaveRequests      LeaveRequest[]
+  payslips           Payslip[]
+  claims             Claim[]
+  loans              Loan[]
+  documents          EmployeeDocument[]     @relation("DocumentOwner")
+  changeRequests     ProfileChangeRequest[]
+  rosterEntries      RosterEntry[]
+  overtime           OvertimeEntry[]
+  statusHistory      EmployeeStatusChange[]
+  compensations      EmployeeCompensation[]
+  payrollLines       PayrollRunLine[]
+  settlement         Settlement?
+  checklists         LifecycleChecklist[]
+  assetAssignments   AssetAssignment[]
+
+  @@index([departmentId])
+  @@index([managerId])
+  @@index([status])
+  @@map("employees")
+}
+
+// ───────────────────────── Phase 1 · Me (self-service) ─────────────────────────
+// Shared with later workstreams: Time & leave approves and administers these, Payroll produces payslips
+// and settles claims and loans, Workforce verifies documents and profile changes.
+
+/// Company holidays. location = null applies everywhere.
+model Holiday {
+  id        String   @id @default(uuid()) @db.Uuid
+  date      DateTime @db.Date
+  name      String   @db.VarChar(120)
+  location  String?  @db.VarChar(80)
+  optional  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@unique([date, location])
+  @@map("holidays")
+}
+
+/// The employer, as printed on payslips and statements. A single row (id 1), edited in Admin → Settings.
+model CompanyProfile {
+  id                 Int      @id @default(1)
+  legalName          String   @db.VarChar(160)
+  shortName          String   @db.VarChar(60)
+  addressLine1       String   @db.VarChar(160)
+  addressLine2       String?  @db.VarChar(160)
+  city               String   @db.VarChar(80)
+  state              String   @db.VarChar(80)
+  postalCode         String   @db.VarChar(10)
+  pan                String?  @db.VarChar(10)
+  tan                String?  @db.VarChar(10)
+  pfEstablishment    String?  @db.VarChar(30) // EPFO establishment code
+  esiEmployerCode    String?  @db.VarChar(17)
+  financialYearStart Int      @default(4) // month the financial year starts (4 = April)
+  updatedAt          DateTime @updatedAt
+
+  @@map("company_profile")
+}
+
+/// Office locations for geo-tagged web check-in.
+model Geofence {
+  id        String             @id @default(uuid()) @db.Uuid
+  name      String             @db.VarChar(120)
+  latitude  Decimal            @db.Decimal(9, 6)
+  longitude Decimal            @db.Decimal(9, 6)
+  radiusM   Int
+  isActive  Boolean            @default(true)
+  records   AttendanceRecord[]
+
+  @@map("geofences")
+}
+
+enum AttendanceSource {
+  WEB
+  BIOMETRIC
+  IMPORT
+  REGULARIZED
+}
+
+/// One work session: clock-in and, once ended, clock-out. workDate is the IST calendar date of the clock-in.
+model AttendanceRecord {
+  id             String           @id @default(uuid()) @db.Uuid
+  employeeId     String           @db.Uuid
+  workDate       DateTime         @db.Date
+  clockInAt      DateTime
+  clockOutAt     DateTime?
+  source         AttendanceSource @default(WEB)
+  inLatitude     Decimal?         @db.Decimal(9, 6)
+  inLongitude    Decimal?         @db.Decimal(9, 6)
+  inAccuracyM    Int?
+  geofenceId     String?          @db.Uuid
+  distanceM      Int?
+  insideGeofence Boolean?
+  createdAt      DateTime         @default(now())
+  employee       Employee         @relation(fields: [employeeId], references: [id])
+  geofence       Geofence?        @relation(fields: [geofenceId], references: [id])
+
+  @@index([employeeId, workDate])
+  @@index([workDate])
+  @@map("attendance_records")
+}
+
+enum RegularizationKind {
+  MISSED_PUNCH
+  WRONG_TIME
+  WORK_FROM_HOME
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  PARTIALLY_APPROVED
+  REJECTED
+  CANCELLED
+}
+
+model Regularization {
+  id                String             @id @default(uuid()) @db.Uuid
+  employeeId        String             @db.Uuid
+  workDate          DateTime           @db.Date
+  kind              RegularizationKind
+  requestedIn       String?            @db.VarChar(5) // "09:05" IST
+  requestedOut      String?            @db.VarChar(5)
+  reason            String             @db.VarChar(500)
+  status            RequestStatus      @default(PENDING)
+  approvalRequestId String?            @unique @db.Uuid
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  employee          Employee           @relation(fields: [employeeId], references: [id])
+
+  @@index([employeeId, workDate])
+  @@map("regularizations")
+}
+
+model LeaveType {
+  id           String             @id @default(uuid()) @db.Uuid
+  code         String             @unique @db.VarChar(10) // CL, SL, EL, CO
+  name         String             @db.VarChar(80)
+  color        String             @db.VarChar(9)
+  annualQuota  Decimal            @db.Decimal(5, 1)
+  carryForward Boolean            @default(false)
+  isActive     Boolean            @default(true)
+  ledger       LeaveLedgerEntry[]
+  requests     LeaveRequest[]
+
+  @@map("leave_types")
+}
+
+enum LedgerReason {
+  ACCRUAL
+  LEAVE_TAKEN
+  LEAVE_CANCELLED
+  ADJUSTMENT
+  CARRY_FORWARD
+  ENCASHMENT
+}
+
+/// Append-only leave ledger. Balance = sum(days) for the year, minus days held by pending requests.
+model LeaveLedgerEntry {
+  id             String       @id @default(uuid()) @db.Uuid
+  employeeId     String       @db.Uuid
+  leaveTypeId    String       @db.Uuid
+  year           Int
+  days           Decimal      @db.Decimal(5, 1) // + credit, - debit
+  reason         LedgerReason
+  leaveRequestId String?      @db.Uuid
+  note           String?      @db.VarChar(300)
+  createdAt      DateTime     @default(now())
+  employee       Employee     @relation(fields: [employeeId], references: [id])
+  leaveType      LeaveType    @relation(fields: [leaveTypeId], references: [id])
+
+  @@index([employeeId, year])
+  @@map("leave_ledger")
+}
+
+model LeaveRequest {
+  id                String        @id @default(uuid()) @db.Uuid
+  employeeId        String        @db.Uuid
+  leaveTypeId       String        @db.Uuid
+  fromDate          DateTime      @db.Date
+  toDate            DateTime      @db.Date
+  days              Decimal       @db.Decimal(5, 1) // working days, excluding weekends and holidays
+  approvedDays      Decimal?      @db.Decimal(5, 1) // set on approval; fewer than `days` after a partial approval
+  approvedDates     Json? // ["YYYY-MM-DD", …] when partially approved
+  reason            String        @db.VarChar(500)
+  status            RequestStatus @default(PENDING)
+  approvalRequestId String?       @unique @db.Uuid
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  employee          Employee      @relation(fields: [employeeId], references: [id])
+  leaveType         LeaveType     @relation(fields: [leaveTypeId], references: [id])
+
+  @@index([employeeId, fromDate])
+  @@index([status])
+  @@map("leave_requests")
+}
+
+/// A payslip. lines = { earnings: [{ label, amount }], deductions: [{ label, amount }] }. Visible to the employee once published.
+model Payslip {
+  id          String    @id @default(uuid()) @db.Uuid
+  employeeId  String    @db.Uuid
+  period      String    @db.Char(7) // YYYY-MM
+  payDate     DateTime  @db.Date
+  gross       Decimal   @db.Decimal(14, 2)
+  deductions  Decimal   @db.Decimal(14, 2)
+  net         Decimal   @db.Decimal(14, 2)
+  lines       Json
+  publishedAt DateTime?
+  createdAt   DateTime  @default(now())
+  employee    Employee  @relation(fields: [employeeId], references: [id])
+
+  @@unique([employeeId, period])
+  @@map("payslips")
+}
+
+enum ClaimCategory {
+  TRAVEL
+  INTERNET
+  MEALS
+  LEARNING
+  EQUIPMENT
+  OTHER
+}
+
+enum ClaimStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PAID
+  CANCELLED
+}
+
+model Claim {
+  id                String        @id @default(uuid()) @db.Uuid
+  reference         String        @unique @db.VarChar(20) // CLM-552
+  employeeId        String        @db.Uuid
+  category          ClaimCategory
+  expenseDate       DateTime      @db.Date
+  amount            Decimal       @db.Decimal(12, 2)
+  note              String        @db.VarChar(300)
+  receiptFileId     String?       @db.Uuid
+  status            ClaimStatus   @default(PENDING)
+  approvalRequestId String?       @unique @db.Uuid
+  paidAt            DateTime?
+  paidInPeriod      String?       @db.Char(7) // YYYY-MM payroll run that reimbursed it
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  employee          Employee      @relation(fields: [employeeId], references: [id])
+  receipt           FileObject?   @relation(fields: [receiptFileId], references: [id])
+
+  @@index([employeeId])
+  @@index([status])
+  @@map("claims")
+}
+
+enum LoanType {
+  SALARY_ADVANCE
+  PERSONAL_LOAN
+  RELOCATION_ADVANCE
+}
+
+enum LoanStatus {
+  REQUESTED
+  ACTIVE
+  CLOSED
+  REJECTED
+  CANCELLED
+}
+
+model Loan {
+  id                String           @id @default(uuid()) @db.Uuid
+  reference         String           @unique @db.VarChar(20) // LN-031
+  employeeId        String           @db.Uuid
+  type              LoanType
+  amount            Decimal          @db.Decimal(12, 2)
+  tenureMonths      Int
+  emi               Decimal?         @db.Decimal(12, 2)
+  instalmentsPaid   Int              @default(0)
+  reason            String           @default("") @db.VarChar(300)
+  status            LoanStatus       @default(REQUESTED)
+  approvalRequestId String?          @unique @db.Uuid
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  employee          Employee         @relation(fields: [employeeId], references: [id])
+  instalments       LoanInstalment[]
+
+  @@index([employeeId])
+  @@map("loans")
+}
+
+enum DocumentCategory {
+  ID_PROOF
+  ADDRESS_PROOF
+  CERTIFICATE
+  CONTRACT
+  TAX
+  OTHER
+}
+
+enum DocumentStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+/// Employee documents (ID proofs, certificates, contracts) and HR-issued tax documents (Form 16).
+model EmployeeDocument {
+  id           String           @id @default(uuid()) @db.Uuid
+  employeeId   String           @db.Uuid
+  fileId       String?          @db.Uuid // null for sample rows seeded without a file
+  category     DocumentCategory
+  title        String           @db.VarChar(160)
+  status       DocumentStatus   @default(PENDING)
+  verifiedById String?          @db.Uuid
+  verifiedAt   DateTime?
+  reviewNote   String?          @db.VarChar(300)
+  createdAt    DateTime         @default(now())
+  employee     Employee         @relation("DocumentOwner", fields: [employeeId], references: [id])
+  file         FileObject?      @relation(fields: [fileId], references: [id])
+  verifiedBy   User?            @relation("DocumentVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
+
+  @@index([employeeId])
+  @@map("employee_documents")
+}
+
+/// Self-service profile edits. Applied to the employee record only after HR approves (Workforce).
+model ProfileChangeRequest {
+  id           String        @id @default(uuid()) @db.Uuid
+  employeeId   String        @db.Uuid
+  changes      Json // { field: { from, to } }
+  reason       String        @db.VarChar(500)
+  status       RequestStatus @default(PENDING)
+  reviewedById String?       @db.Uuid
+  reviewedAt   DateTime?
+  reviewNote   String?       @db.VarChar(500)
+  createdAt    DateTime      @default(now())
+  employee     Employee      @relation(fields: [employeeId], references: [id])
+  reviewedBy   User?         @relation("ChangeReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([employeeId, status])
+  @@map("profile_change_requests")
+}
+
+// ───────────────────────── Phase 1 · Time & leave ─────────────────────────
+
+/// Shift definitions. Times are IST wall-clock "HH:MM"; a night shift ends the next day.
+model Shift {
+  id           String          @id @default(uuid()) @db.Uuid
+  code         String          @unique @db.VarChar(10) // G, M, N
+  name         String          @db.VarChar(80)
+  startTime    String          @db.VarChar(5)
+  endTime      String          @db.VarChar(5)
+  graceMinutes Int             @default(10)
+  isActive     Boolean         @default(true)
+  roster       RosterEntry[]
+  overtime     OvertimeEntry[]
+
+  @@map("shifts")
+}
+
+enum RosterKind {
+  SHIFT
+  WEEK_OFF
+}
+
+/// One day of one employee's roster. Leave and holidays are derived, not stored here.
+model RosterEntry {
+  id          String     @id @default(uuid()) @db.Uuid
+  employeeId  String     @db.Uuid
+  date        DateTime   @db.Date
+  kind        RosterKind @default(SHIFT)
+  shiftId     String?    @db.Uuid
+  publishedAt DateTime?
+  updatedAt   DateTime   @updatedAt
+  employee    Employee   @relation(fields: [employeeId], references: [id])
+  shift       Shift?     @relation(fields: [shiftId], references: [id])
+
+  @@unique([employeeId, date])
+  @@index([date])
+  @@map("roster_entries")
+}
+
+model OvertimeEntry {
+  id                String        @id @default(uuid()) @db.Uuid
+  employeeId        String        @db.Uuid
+  workDate          DateTime      @db.Date
+  hours             Decimal       @db.Decimal(4, 1)
+  shiftId           String?       @db.Uuid
+  reason            String        @db.VarChar(300)
+  status            RequestStatus @default(PENDING)
+  approvalRequestId String?       @unique @db.Uuid
+  paidInPeriod      String?       @db.Char(7) // YYYY-MM, set by payroll
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  employee          Employee      @relation(fields: [employeeId], references: [id])
+  shift             Shift?        @relation(fields: [shiftId], references: [id])
+
+  @@index([employeeId, workDate])
+  @@index([status])
+  @@map("overtime_entries")
+}
+
+// ───────────────────────── Phase 1 · Workforce ─────────────────────────
+
+/// Every change of employment status (probation → active, notice served, exit), for history and audit.
+model EmployeeStatusChange {
+  id            String           @id @default(uuid()) @db.Uuid
+  employeeId    String           @db.Uuid
+  fromStatus    EmploymentStatus
+  toStatus      EmploymentStatus
+  effectiveDate DateTime         @db.Date
+  reason        String           @db.VarChar(300)
+  changedById   String?          @db.Uuid
+  createdAt     DateTime         @default(now())
+  employee      Employee         @relation(fields: [employeeId], references: [id])
+  changedBy     User?            @relation(fields: [changedById], references: [id], onDelete: SetNull)
+
+  @@index([employeeId])
+  @@map("employee_status_changes")
+}
+
+enum LifecycleKind {
+  ONBOARDING
+  OFFBOARDING
+}
+
+enum ChecklistStatus {
+  OPEN
+  COMPLETED
+  CANCELLED
+}
+
+/// Reusable checklist: tasks = [{ "label": "Laptop & ID card issued", "owner": "IT" }, …]
+model LifecycleTemplate {
+  id         String               @id @default(uuid()) @db.Uuid
+  kind       LifecycleKind
+  name       String               @db.VarChar(120)
+  tasks      Json
+  isActive   Boolean              @default(true)
+  updatedAt  DateTime             @updatedAt
+  checklists LifecycleChecklist[]
+
+  @@unique([kind, name])
+  @@map("lifecycle_templates")
+}
+
+/// An onboarding or offboarding run. A joiner may not have an employee record yet (personName only).
+model LifecycleChecklist {
+  id         String             @id @default(uuid()) @db.Uuid
+  kind       LifecycleKind
+  employeeId String?            @db.Uuid
+  personName String             @db.VarChar(120)
+  title      String             @db.VarChar(160) // e.g. "Software Engineer · Platform"
+  keyDate    DateTime           @db.Date // joining date or last working day
+  templateId String?            @db.Uuid
+  status     ChecklistStatus    @default(OPEN)
+  createdAt  DateTime           @default(now())
+  updatedAt  DateTime           @updatedAt
+  employee   Employee?          @relation(fields: [employeeId], references: [id])
+  template   LifecycleTemplate? @relation(fields: [templateId], references: [id])
+  tasks      LifecycleTask[]
+
+  @@index([kind, status])
+  @@index([employeeId])
+  @@map("lifecycle_checklists")
+}
+
+model LifecycleTask {
+  id          String             @id @default(uuid()) @db.Uuid
+  checklistId String             @db.Uuid
+  sortOrder   Int
+  label       String             @db.VarChar(200)
+  owner       String             @db.VarChar(60) // team: HR, IT, Payroll, Manager, Talent acquisition
+  done        Boolean            @default(false)
+  doneById    String?            @db.Uuid
+  doneAt      DateTime?
+  checklist   LifecycleChecklist @relation(fields: [checklistId], references: [id], onDelete: Cascade)
+  doneBy      User?              @relation(fields: [doneById], references: [id], onDelete: SetNull)
+
+  @@index([checklistId])
+  @@map("lifecycle_tasks")
+}
+
+enum AssetStatus {
+  IN_STOCK
+  ALLOCATED
+  RETURN_DUE
+  RETIRED
+}
+
+model Asset {
+  id          String            @id @default(uuid()) @db.Uuid
+  tag         String            @unique @db.VarChar(30) // LAP-0412
+  type        String            @db.VarChar(40) // Laptop, ID card, Monitor, Phone
+  model       String            @db.VarChar(120)
+  serialNo    String?           @db.VarChar(80)
+  status      AssetStatus       @default(IN_STOCK)
+  condition   String            @default("Good") @db.VarChar(40)
+  notes       String            @default("") @db.VarChar(300)
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  assignments AssetAssignment[]
+
+  @@index([status])
+  @@map("assets")
+}
+
+/// Who held which asset when. The open assignment (returnedOn = null) is the current holder.
+model AssetAssignment {
+  id                String    @id @default(uuid()) @db.Uuid
+  assetId           String    @db.Uuid
+  employeeId        String    @db.Uuid
+  assignedOn        DateTime  @db.Date
+  returnedOn        DateTime? @db.Date
+  conditionOnReturn String?   @db.VarChar(40)
+  assignedById      String?   @db.Uuid
+  createdAt         DateTime  @default(now())
+  asset             Asset     @relation(fields: [assetId], references: [id])
+  employee          Employee  @relation(fields: [employeeId], references: [id])
+  assignedBy        User?     @relation("AssetAssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+
+  @@index([assetId])
+  @@index([employeeId])
+  @@map("asset_assignments")
+}
+
+// ───────────── Payroll ─────────────
+
+/// Statutory and payroll rules (PF, ESI, PT, TDS, gratuity, overtime, LOP). The latest version effective on or before a period applies.
+model StatutoryConfig {
+  id            String   @id @default(uuid()) @db.Uuid
+  effectiveFrom DateTime @db.Date
+  rules         Json
+  note          String   @default("") @db.VarChar(300)
+  createdBy     String?  @db.VarChar(160)
+  createdAt     DateTime @default(now())
+
+  @@index([effectiveFrom])
+  @@map("statutory_configs")
+}
+
+model SalaryStructure {
+  id            String                 @id @default(uuid()) @db.Uuid
+  name          String                 @unique @db.VarChar(80)
+  grades        String[]
+  department    String?                @db.VarChar(120)
+  components    Json
+  isActive      Boolean                @default(true)
+  createdAt     DateTime               @default(now())
+  updatedAt     DateTime               @updatedAt
+  compensations EmployeeCompensation[]
+
+  @@map("salary_structures")
+}
+
+/// Compensation history: the row with the latest effectiveFrom on or before a date applies.
+model EmployeeCompensation {
+  id            String          @id @default(uuid()) @db.Uuid
+  employeeId    String          @db.Uuid
+  structureId   String          @db.Uuid
+  annualCtc     Decimal         @db.Decimal(14, 2)
+  effectiveFrom DateTime        @db.Date
+  reason        String          @db.VarChar(300)
+  createdBy     String?         @db.VarChar(160)
+  createdAt     DateTime        @default(now())
+  employee      Employee        @relation(fields: [employeeId], references: [id])
+  structure     SalaryStructure @relation(fields: [structureId], references: [id])
+
+  @@unique([employeeId, effectiveFrom])
+  @@map("employee_compensation")
+}
+
+enum PayrollRunStatus {
+  DRAFT
+  LOCKED
+  COMPUTED
+  REVIEWED
+  APPROVED
+  DISBURSED
+}
+
+model PayrollRun {
+  id          String            @id @default(uuid()) @db.Uuid
+  period      String            @unique @db.Char(7) // YYYY-MM
+  payDate     DateTime          @db.Date
+  status      PayrollRunStatus  @default(DRAFT)
+  /// Frozen at lock: rules, holidays and each employee's inputs (CTC, structure, days, overtime, claims, loans).
+  inputs      Json?
+  /// Step history: [{ step, at, by, userId }]
+  history     Json              @default("[]")
+  totals      Json?
+  publishedAt DateTime?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  lines       PayrollRunLine[]
+  filings     StatutoryFiling[]
+  instalments LoanInstalment[]
+
+  @@map("payroll_runs")
+}
+
+model PayrollRunLine {
+  id            String     @id @default(uuid()) @db.Uuid
+  runId         String     @db.Uuid
+  employeeId    String     @db.Uuid
+  workingDays   Int
+  unpaidDays    Decimal    @db.Decimal(5, 1)
+  gross         Decimal    @db.Decimal(14, 2)
+  contributions Decimal    @db.Decimal(14, 2)
+  deductions    Decimal    @db.Decimal(14, 2)
+  net           Decimal    @db.Decimal(14, 2)
+  employerCost  Decimal    @db.Decimal(14, 2)
+  /// Payslip lines (earnings, deductions, employer contributions, days) and statutory components.
+  lines         Json
+  components    Json
+  /// [{ kind, label }] events and the change against the previous run.
+  variances     Json       @default("[]")
+  run           PayrollRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  employee      Employee   @relation(fields: [employeeId], references: [id])
+
+  @@unique([runId, employeeId])
+  @@map("payroll_run_lines")
+}
+
+model LoanInstalment {
+  id        String      @id @default(uuid()) @db.Uuid
+  loanId    String      @db.Uuid
+  runId     String?     @db.Uuid
+  period    String      @db.Char(7)
+  amount    Decimal     @db.Decimal(12, 2)
+  createdAt DateTime    @default(now())
+  loan      Loan        @relation(fields: [loanId], references: [id])
+  run       PayrollRun? @relation(fields: [runId], references: [id])
+
+  @@unique([loanId, period])
+  @@map("loan_instalments")
+}
+
+enum FilingStatus {
+  READY
+  FILED
+}
+
+model StatutoryFiling {
+  id         String       @id @default(uuid()) @db.Uuid
+  code       String       @db.VarChar(20) // PF, ESI, TDS, PT-Karnataka …
+  name       String       @db.VarChar(120)
+  period     String       @db.Char(7)
+  dueDate    DateTime     @db.Date
+  amount     Decimal      @db.Decimal(14, 2)
+  employees  Int          @default(0)
+  status     FilingStatus @default(READY)
+  runId      String?      @db.Uuid
+  challanRef String?      @db.VarChar(60)
+  filedOn    DateTime?    @db.Date
+  filedBy    String?      @db.VarChar(160)
+  createdAt  DateTime     @default(now())
+  run        PayrollRun?  @relation(fields: [runId], references: [id])
+
+  @@unique([code, period])
+  @@map("statutory_filings")
+}
+
+enum SettlementStatus {
+  DRAFT
+  APPROVED
+  PAID
+}
+
+model Settlement {
+  id             String                @id @default(uuid()) @db.Uuid
+  employeeId     String                @unique @db.Uuid
+  status         SettlementStatus      @default(DRAFT)
+  lastWorkingDay DateTime              @db.Date
+  /// { payable: [...], recoveries: [...], yearsOfService, gratuityEligible, inputs }
+  data           Json
+  net            Decimal               @db.Decimal(14, 2)
+  createdBy      String?               @db.VarChar(160)
+  approvedBy     String?               @db.VarChar(160)
+  approvedAt     DateTime?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+  employee       Employee              @relation(fields: [employeeId], references: [id])
+  clearances     SettlementClearance[]
+
+  @@map("settlements")
+}
+
+model SettlementClearance {
+  id           String     @id @default(uuid()) @db.Uuid
+  settlementId String     @db.Uuid
+  key          String     @db.VarChar(20) // MANAGER, IT, FINANCE, HR
+  label        String     @db.VarChar(120)
+  sortOrder    Int
+  done         Boolean    @default(false)
+  note         String     @default("") @db.VarChar(300)
+  doneBy       String?    @db.VarChar(160)
+  doneAt       DateTime?
+  settlement   Settlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+
+  @@unique([settlementId, key])
+  @@map("settlement_clearances")
+}

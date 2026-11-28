@@ -1,0 +1,17 @@
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# Environment files hold machine-specific values and, later, secrets.
+.env
+.env.*
+!.env.example
+
+# Generated Prisma client and uploaded files
+src/server/db/generated/
+storage/
+
+# Local archives
+*.zip
