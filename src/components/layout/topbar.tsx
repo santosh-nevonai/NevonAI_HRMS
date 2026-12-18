@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Bell, ChevronDown, ChevronRight, LogOut, Menu, Search, UserRound } from 'lucide-react';
 import { groupOf } from '@/config/navigation';
@@ -8,18 +8,23 @@ import { ThemeSwitch } from '@/components/shared/theme-switch';
 import { useCurrentPage } from '@/hooks/use-current-page';
 import { useHrms } from '@/providers/hrms-provider';
 
-export function Topbar({ onMenu, onSearch, onNotifications }: { onMenu: () => void; onSearch: () => void; onNotifications: () => void }) {
+export function Topbar({ onMenu, onSearch, onNotifications, unreadCount = 0 }: { onMenu: () => void; onSearch: () => void; onNotifications: () => void; unreadCount?: number }) {
   const { session, theme, setTheme, signOut } = useHrms();
   const name = session?.user.name ?? '…';
   const designation = session?.employee?.designation ?? '';
   const initials = name.split(/\s+/).map(part => part[0]).join('').slice(0, 2).toUpperCase();
   const page = useCurrentPage();
   const [account, setAccount] = useState(false);
+  const accountRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const close = (event: KeyboardEvent) => { if (event.key === 'Escape') setAccount(false); };
-    window.addEventListener('keydown', close);
-    return () => window.removeEventListener('keydown', close);
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setAccount(false); };
+    const onClick = (event: MouseEvent) => {
+      if (accountRef.current && !accountRef.current.contains(event.target as Node)) setAccount(false);
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousedown', onClick);
+    return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('mousedown', onClick); };
   }, []);
 
   return <header className="topbar">
@@ -30,8 +35,8 @@ export function Topbar({ onMenu, onSearch, onNotifications }: { onMenu: () => vo
     <div className="topbar-actions">
       <button className="search-button" aria-label="Search workspace" onClick={onSearch}><Search size={18} /><span>Search workspace</span><kbd>Ctrl K</kbd></button>
       <ThemeSwitch value={theme} onChange={setTheme} compact />
-      <button className="icon-button bell" aria-label="Notifications" onClick={onNotifications}><Bell size={20} /><i /></button>
-      <div className="account">
+      <button className="icon-button bell" aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : 'Notifications'} onClick={onNotifications}><Bell size={20} />{unreadCount > 0 && <i />}</button>
+      <div className="account" ref={accountRef}>
         <button className="account-button" aria-label="Account menu" aria-expanded={account} onClick={() => setAccount(!account)}>
           <span className="avatar navy">{initials}</span><span className="account-name"><strong>{name}</strong><small>{designation}</small></span><ChevronDown size={15} />
         </button>

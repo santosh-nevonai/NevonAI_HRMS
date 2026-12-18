@@ -129,6 +129,7 @@ export function Holidays() {
   const current = editing && editing !== 'new' ? editing : null;
   const monthLabel = new Intl.DateTimeFormat('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(Date.UTC(year, month, 1));
   const holidays = list.data?.data ?? [];
+  const hasOptional = holidays.some(h => h.optional);
 
   return <>
     <PageHeading page={page} actions={<>
@@ -152,7 +153,11 @@ export function Holidays() {
             return <span key={date} className={off ? 'holiday-date' : hs.length ? 'holiday-date optional' : date === today ? 'today-date' : ''} title={label || undefined} aria-label={label ? `${i + 1}: ${label}` : undefined}>{i + 1}</span>;
           })}
         </div>
-        <div className="card-body muted small" style={{ paddingTop: 0 }}>Filled dates are days off; outlined dates are optional holidays you can choose to take as leave.</div>
+        <div className="card-body muted small" style={{ paddingTop: 0 }}>
+          {hasOptional
+            ? 'Filled dates are days off; outlined dates are optional holidays you can choose to take as leave.'
+            : 'Filled dates are company holidays (days off).'}
+        </div>
       </section>
       <section className="card"><CardHead title={`Holidays in ${year}`} icon={CalendarRange} subtitle={location ? `Company-wide and ${location}` : 'All locations'}
         action={<div className="calendar-buttons"><button className="icon-button" aria-label="Previous year" onClick={() => setYear(y => y - 1)}><ChevronLeft size={18} /></button><button className="icon-button" aria-label="Next year" onClick={() => setYear(y => y + 1)}><ChevronRight size={18} /></button></div>} />

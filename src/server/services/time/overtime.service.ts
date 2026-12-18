@@ -45,6 +45,11 @@ export const overtimeService = {
     if (await db.overtimeEntry.findFirst({ where: { employeeId: me.employee.id, workDate: dateOnly(input.date), status: { in: ['PENDING', 'APPROVED'] } } })) {
       throw conflict('You’ve already logged overtime for that day.');
     }
+    const worked = await db.attendanceRecord.findFirst({
+      where: { employeeId: me.employee.id, workDate: dateOnly(input.date), clockOutAt: { not: null } },
+      select: { id: true },
+    });
+    if (!worked) throw unprocessable('Overtime can only be logged after you have clocked out for that day.');
     const rostered = await db.rosterEntry.findUnique({ where: { employeeId_date: { employeeId: me.employee.id, date: dateOnly(input.date) } }, select: { shiftId: true } });
     const created = await db.$transaction(async tx => {
       const entry = await tx.overtimeEntry.create({ data: { employeeId: me.employee.id, workDate: dateOnly(input.date), hours: input.hours, reason: input.reason.trim(), shiftId: rostered?.shiftId ?? null } });

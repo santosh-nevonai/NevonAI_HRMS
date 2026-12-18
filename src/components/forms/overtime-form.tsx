@@ -29,7 +29,7 @@ export function OvertimeForm({ onDone }: { onDone: (submitted: boolean) => void 
 
   return <form className="leave-form" onSubmit={submit}>
     <label>Date<input type="date" name="date" defaultValue={today} max={today} required /></label>
-    <label>Hours<input type="number" name="hours" min={0.5} max={12} step={0.5} defaultValue={2} required /></label>
+    <label>Hours<input type="number" name="hours" min={0.5} max={12} step={0.5} placeholder="e.g. 2" required /></label>
     <label className="full">What did you work on?<input name="reason" required minLength={3} maxLength={300} placeholder="e.g. Release cut-over" /></label>
     {error && <p className="message error full" role="alert">{error}</p>}
     <div className="form-actions full"><button className="button secondary" type="button" onClick={() => onDone(false)}>Cancel</button><button className="button primary" disabled={busy}>{busy ? 'Submitting…' : 'Log overtime'}</button></div>

@@ -4,6 +4,7 @@ import { db } from '../../db/client';
 import { notFound, unprocessable } from '../../http';
 import { dateOnly, eachDay, istDate, istInstant, istTime, isoDay, isWeekend } from '../../lib/dates';
 import { audit } from '../audit.service';
+import { isAutoClosed } from '../me/attendance.service';
 import { MONTHLY_LIMIT } from '../me/regularization.service';
 import { fullName, timeScope } from './common';
 
@@ -28,22 +29,28 @@ export const attendanceAdminService = {
       db.holiday.findFirst({ where: { date: dateOnly(date), location: null } }),
     ]);
     const now = Date.now();
+    const today = istDate(new Date(now));
+    const isPastDay = date < today;
     const rows = people.map(p => {
       const mine = records.filter(r => r.employeeId === p.id);
       const leave = leaves.find(l => l.employeeId === p.id && (!Array.isArray(l.approvedDates) || (l.approvedDates as string[]).includes(date)));
       const first = mine[0];
       const last = mine[mine.length - 1];
-      const minutes = mine.reduce((n, r) => n + Math.max(0, Math.floor(((r.clockOutAt?.getTime() ?? now) - r.clockInAt.getTime()) / 60000)), 0);
-      const status = first ? (last.clockOutAt ? 'PRESENT' : 'WORKING') : leave ? 'ON_LEAVE' : holiday ? 'HOLIDAY' : isWeekend(date) ? 'WEEKEND' : date > istDate() ? 'UPCOMING' : 'ABSENT';
+      const missedPunch = Boolean(last && ((!last.clockOutAt && isPastDay) || isAutoClosed(last.clockOutAt)));
+      const minutes = mine.reduce((n, r) => {
+        if ((!r.clockOutAt && isPastDay) || isAutoClosed(r.clockOutAt)) return n;
+        return n + Math.max(0, Math.floor(((r.clockOutAt?.getTime() ?? now) - r.clockInAt.getTime()) / 60000));
+      }, 0);
+      const status = first ? (missedPunch ? 'MISSED_PUNCH' : last.clockOutAt ? 'PRESENT' : 'WORKING') : leave ? 'ON_LEAVE' : holiday ? 'HOLIDAY' : isWeekend(date) ? 'WEEKEND' : date > today ? 'UPCOMING' : 'ABSENT';
       return {
         employee: { id: p.id, code: p.code, name: fullName(p), department: p.department.name, location: p.location },
-        status, clockIn: first ? istTime(first.clockInAt) : null, clockOut: last?.clockOutAt ? istTime(last.clockOutAt) : null, minutes,
+        status, clockIn: first ? istTime(first.clockInAt) : null, clockOut: !missedPunch && last?.clockOutAt ? istTime(last.clockOutAt) : null, minutes,
         source: first?.source ?? null, insideGeofence: first?.insideGeofence ?? null, place: first?.geofence?.name ?? null, distanceM: first?.distanceM ?? null,
         leave: leave ? leave.leaveType.name : null,
       };
     });
     const count = (s: string) => rows.filter(r => r.status === s).length;
-    return { date, holiday: holiday?.name ?? null, summary: { total: rows.length, present: count('PRESENT') + count('WORKING'), onLeave: count('ON_LEAVE'), absent: count('ABSENT'), outsideGeofence: rows.filter(r => r.insideGeofence === false).length }, rows };
+    return { date, holiday: holiday?.name ?? null, summary: { total: rows.length, present: count('PRESENT') + count('WORKING') + count('MISSED_PUNCH'), onLeave: count('ON_LEAVE'), absent: count('ABSENT'), outsideGeofence: rows.filter(r => r.insideGeofence === false).length }, rows };
   },
 
   /** CSV punch import: employee_code,date,clock_in,clock_out (24-hour IST). Rows outside scope or duplicated are skipped. */

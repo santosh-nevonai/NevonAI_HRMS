@@ -41,8 +41,12 @@ export function Attendance() {
       <Tabs label="Attendance" value={tab} onChange={setTab} tabs={[{ id: 'log', label: 'Attendance log' }, { id: 'reg', label: 'Regularization requests', count: regs.data?.data.length }, { id: 'ot', label: 'My overtime', count: overtime.data?.data.length }]} />
       {tab === 'log'
         ? (data ? <DataTable head={['Date', 'Clock-in', 'Clock-out', 'Worked time', 'Location']} empty="No attendance in the last 30 days."
-          rows={data.records.map(r => [dateText(r.date, { weekday: 'short', day: 'numeric', month: 'short' }), clockText(r.clockInLocal), r.open ? 'In progress' : clockText(r.clockOutLocal), minutesText(r.minutes),
-            <span key="g" className="geo" style={{ marginTop: 0 }}><MapPin size={13} />{placeText(r)}</span>])} />
+          rows={data.records.map(r => [dateText(r.date, { weekday: 'short', day: 'numeric', month: 'short' }), clockText(r.clockInLocal),
+            r.missedPunch ? <Status key="m" tone="warn">Missed punch · Regularize</Status> : r.open ? 'In progress' : clockText(r.clockOutLocal),
+            r.missedPunch ? '—' : minutesText(r.minutes),
+            r.insideGeofence === false
+              ? <Status key="g" tone="warn">{`${placeText(r) ?? 'Outside geofence'} · Approval needed`}</Status>
+              : <span key="g" className="geo" style={{ marginTop: 0 }}><MapPin size={13} />{placeText(r)}</span>])} />
           : <LoadState loading={log.loading} error={log.error} onRetry={log.reload} />)
         : tab === 'ot' ? (overtime.data ? <DataTable head={['Date', 'Hours', 'Reason', 'Status']} numeric={[1]} empty="No overtime logged." rows={overtime.data.data.map(o => [dateText(o.date), o.hours, o.reason, <Status key="s">{o.paidInPeriod ? 'Paid' : statusLabel(o.status)}</Status>])} /> : <LoadState loading={overtime.loading} error={overtime.error} onRetry={overtime.reload} />)
         : (regs.data ? <>

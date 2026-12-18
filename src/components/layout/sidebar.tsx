@@ -44,6 +44,6 @@ export function Sidebar({ open, onNavigate, onHelp }: { open: boolean; onNavigat
         </div>;
       })}
     </nav>
-    <div className="sidebar-bottom"><button className="nav-item" onClick={onHelp}><CircleHelp size={18} /> Help center</button><div className="demo-label"><span /> Demo workspace</div></div>
+    <div className="sidebar-bottom"><button className="nav-item" onClick={onHelp}><CircleHelp size={18} /> Help center</button><div className="demo-label"><span /> {process.env.NEXT_PUBLIC_APP_NAME ?? 'NevonAI HRMS'}</div></div>
   </aside>;
 }

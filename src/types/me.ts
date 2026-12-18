@@ -6,7 +6,7 @@ export type RequestStatus = 'PENDING' | 'APPROVED' | 'PARTIALLY_APPROVED' | 'REJ
 
 export type AttendanceEntry = {
   id: string; date: string; clockIn: string; clockOut: string | null; clockInLocal: string; clockOutLocal: string | null;
-  minutes: number; open: boolean; source: string; insideGeofence: boolean | null; place: string | null; distanceM: number | null;
+  minutes: number; open: boolean; missedPunch: boolean; source: string; insideGeofence: boolean | null; place: string | null; distanceM: number | null;
 };
 export type LastWeek = { from: string; to: string; days: { date: string; minutes: number }[]; averageMinutes: number };
 export type AttendanceLog = { today: { date: string; clockedIn: boolean; current: AttendanceEntry | null }; lastWeek: LastWeek; records: AttendanceEntry[]; range: { from: string; to: string } };

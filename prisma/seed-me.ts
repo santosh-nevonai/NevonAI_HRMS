@@ -11,8 +11,21 @@ const ist = (iso: string, hhmm: string) => new Date(new Date(`${iso}T${hhmm}:00.
 const to24h = (t: string) => { const [, h, m, ap] = t.match(/(\d+):(\d+)\s*(AM|PM)/)!; const hh = (Number(h) % 12) + (ap === 'PM' ? 12 : 0); return `${String(hh).padStart(2, '0')}:${m}`; };
 
 const HOLIDAYS = [
-  { date: '2026-01-26', name: 'Republic Day' }, { date: '2026-08-15', name: 'Independence Day' }, { date: '2026-10-02', name: 'Gandhi Jayanti' },
-  { date: '2026-11-09', name: 'Diwali' }, ...demoHolidays.map(h => ({ date: h.date, name: h.name })),
+  { date: '2026-01-26', name: 'Republic Day' },
+  { date: '2026-03-04', name: 'Holi' },
+  { date: '2026-03-26', name: 'Ram Navami' },
+  { date: '2026-03-31', name: 'Mahavir Jayanti' },
+  { date: '2026-04-03', name: 'Good Friday' },
+  { date: '2026-05-01', name: 'Buddha Purnima' },
+  { date: '2026-05-27', name: 'Bakrid' },
+  { date: '2026-06-26', name: 'Muharram' },
+  { date: '2026-08-15', name: 'Independence Day' },
+  { date: '2026-09-04', name: 'Janmashtami' },
+  { date: '2026-10-02', name: 'Gandhi Jayanti' },
+  { date: '2026-10-20', name: 'Dussehra' },
+  { date: '2026-11-08', name: 'Diwali' },
+  { date: '2026-11-24', name: 'Guru Nanak Jayanti' },
+  ...demoHolidays.map(h => ({ date: h.date, name: h.name })),
 ];
 const GEOFENCES = [
   { name: 'Bengaluru HQ', city: 'Bengaluru', latitude: 12.9716, longitude: 77.5946, radiusM: 200 },

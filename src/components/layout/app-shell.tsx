@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import { Check, ChevronRight, ClipboardCheck, Lock, Megaphone, Search, X } from 'lucide-react';
@@ -24,8 +24,13 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [panel, setPanel] = useState<Panel>(null);
   const [mobile, setMobile] = useState(false);
   const [query, setQuery] = useState('');
-  const notes = useApi<{ data: { id: string; title: string; body: string; link: string | null; readAt: string | null; createdAt: string }[]; unread: number }>(panel === 'notifications' ? '/api/notifications' : null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const notes = useApi<{ data: { id: string; title: string; body: string; link: string | null; readAt: string | null; createdAt: string }[]; unread: number }>(session ? '/api/notifications' : null);
   const allowed = can(page.module, 'view');
+
+  useEffect(() => {
+    if (panel === 'search') requestAnimationFrame(() => searchRef.current?.focus());
+  }, [panel]);
 
   // The proxy only checks that a cookie exists; if the server says the session is gone, clear it and sign in again.
   useEffect(() => {
@@ -51,7 +56,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     {mobile && <button className="scrim" aria-label="Close navigation" onClick={() => setMobile(false)} />}
     <Sidebar open={mobile} onNavigate={() => setMobile(false)} onHelp={() => openPanel('help')} />
     <div className="app-main">
-      <Topbar onMenu={() => setMobile(true)} onSearch={() => openPanel('search')} onNotifications={() => openPanel('notifications')} />
+      <Topbar onMenu={() => setMobile(true)} onSearch={() => openPanel('search')} onNotifications={() => { openPanel('notifications'); notes.reload(); }} unreadCount={notes.data?.unread ?? 0} />
       <main className="content">
         {previewing && <p className="note no-print" style={{ marginBottom: 14 }}><Lock size={16} />Previewing the interface as {role}. This changes what you see only; the server still applies your own role ({session?.role.name}).</p>}
         {sessionStatus === 'loading' ? <div className="page-loading" role="status"><span className="spinner" aria-hidden="true" />Loading your workspace…</div> : allowed ? children : <section className="card"><div className="empty"><Lock size={34} />
@@ -65,7 +70,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
     {panel && <ModalBox title={{ search: 'Search workspace', notifications: 'Notifications', help: 'Help center' }[panel]} close={() => setPanel(null)}>
       {panel === 'search' && <>
-        <label className="input-search"><Search size={18} /><input autoFocus aria-label="Search pages" value={query} placeholder="Search pages and modules" onChange={event => setQuery(event.target.value)} /></label>
+        <label className="input-search"><Search size={18} /><input ref={searchRef} autoFocus aria-label="Search pages" value={query} placeholder="Search pages and modules" onChange={event => setQuery(event.target.value)} /></label>
         <div className="modal-list">
           {results.map(p => <button key={p.id} onClick={() => navigate(pathFor(p.id))}><p.icon size={17} />{p.label}<small>{groupOf(p.id) ?? ''}</small><ChevronRight size={16} /></button>)}
           {!results.length && <p className="muted">No matching pages.</p>}

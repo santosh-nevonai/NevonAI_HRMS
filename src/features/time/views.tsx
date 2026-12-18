@@ -302,7 +302,7 @@ export function Overtime() {
 }
 
 /* ───────────── Attendance reports & time settings ───────────── */
-const DAY_STATUS: Record<string, string> = { PRESENT: 'Present', WORKING: 'Working', ON_LEAVE: 'On leave', ABSENT: 'Absent', HOLIDAY: 'Holiday', WEEKEND: 'Weekend', UPCOMING: '—' };
+const DAY_STATUS: Record<string, string> = { PRESENT: 'Present', WORKING: 'Working', MISSED_PUNCH: 'Missed punch', ON_LEAVE: 'On leave', ABSENT: 'Absent', HOLIDAY: 'Holiday', WEEKEND: 'Weekend', UPCOMING: '—' };
 
 function TeamDayTab() {
   const [date, setDate] = useState(todayIST());
@@ -314,8 +314,8 @@ function TeamDayTab() {
       <div className="card-body muted small">{d.summary.present} present · {d.summary.onLeave} on leave · {d.summary.absent} absent · {d.summary.outsideGeofence} outside geofence · {d.summary.total} in scope</div>
       <DataTable head={['Employee', 'Status', 'Clock-in', 'Clock-out', 'Worked', 'Location']} empty="No one in your scope."
         rows={d.rows.map(r => [<NameTag key="p" name={r.employee.name} sub={`${r.employee.code} · ${r.employee.department}`} />,
-          <Status key="s" tone={r.status === 'ABSENT' ? 'bad' : r.status === 'ON_LEAVE' ? 'warn' : r.status === 'PRESENT' || r.status === 'WORKING' ? 'ok' : 'info'}>{r.leave ? `On leave · ${r.leave}` : DAY_STATUS[r.status] ?? r.status}</Status>,
-          clockText(r.clockIn), r.status === 'WORKING' ? 'Working' : clockText(r.clockOut), r.minutes ? minutesText(r.minutes) : '—',
+          <Status key="s" tone={r.status === 'ABSENT' ? 'bad' : r.status === 'ON_LEAVE' || r.status === 'MISSED_PUNCH' ? 'warn' : r.status === 'PRESENT' || r.status === 'WORKING' ? 'ok' : 'info'}>{r.leave ? `On leave · ${r.leave}` : DAY_STATUS[r.status] ?? r.status}</Status>,
+          clockText(r.clockIn), r.status === 'WORKING' ? 'Working' : r.status === 'MISSED_PUNCH' ? 'Missed punch' : clockText(r.clockOut), r.minutes ? minutesText(r.minutes) : '—',
           r.insideGeofence === null ? <span key="l" className="muted small">{r.source === 'IMPORT' ? 'Imported' : r.source === 'REGULARIZED' ? 'Regularized' : r.clockIn ? 'Not shared' : '—'}</span>
             : <span key="l" className="geo" style={{ marginTop: 0 }}><MapPin size={13} />{r.insideGeofence ? r.place : `Outside (${((r.distanceM ?? 0) / 1000).toFixed(1)} km)`}</span>])} />
     </>}
